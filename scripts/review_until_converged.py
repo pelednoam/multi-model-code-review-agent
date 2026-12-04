@@ -24,6 +24,7 @@ entry point and a back-compat re-export shim so existing imports like
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -375,9 +376,14 @@ def main() -> int:
 
     previous_fp: set[FindingKey] = set()
     context = (
-        "Autonomous review. Find and report all issues; a person will fix them."
-        if args.report_only
-        else "Autonomous review loop. Find and fix all issues until convergence."
+        # REVIEW_CONTEXT wins when set, so a caller can brief the round without editing this file;
+        # otherwise upstream's report-only / fix-loop distinction stands.
+        os.environ.get("REVIEW_CONTEXT")
+        or (
+            "Autonomous review. Find and report all issues; a person will fix them."
+            if args.report_only
+            else "Autonomous review loop. Find and fix all issues until convergence."
+        )
     )
 
     for round_num in range(1, args.max_rounds + 1):

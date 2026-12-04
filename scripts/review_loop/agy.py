@@ -86,8 +86,8 @@ def agy_model_choice(also_hide: tuple[Path, ...] = ()) -> tuple[str | None, str]
     Not a hard-coded default. Which slugs exist depends on the Google plan behind the
     sign-in and changes with releases, and an unknown slug is an error rather than a
     fallback -- so a fixed default would fail on any machine that lacks it. Asking
-    ``agy models`` instead picks what this machine actually has, and moves to a newer
-    model (Gemini 4 Argon, once the plan includes it) without anyone editing anything.
+    ``agy models`` instead picks what this machine actually has: Neon, the default
+    (``_PREFERRED``), where the plan lists it, else the newest Gemini model there is.
     """
     explicit = os.environ.get("AGY_MODEL")
     if explicit:
@@ -134,8 +134,8 @@ def _picked_agy_model(also_hide: tuple[Path, ...] = ()) -> tuple[str | None, str
             " is a Gemini model; set AGY_MODEL to use one anyway"
         )
     return pick, (
-        f"AGY_MODEL is unset; picked {pick} (newest Gemini, medium effort first,"
-        f" of {len(slugs)} in `agy models`)"
+        f"AGY_MODEL is unset; picked {pick} (Neon, else newest Gemini;"
+        f" medium effort first, of {len(slugs)} in `agy models`)"
     )
 
 
@@ -182,18 +182,24 @@ _NOT_A_REVIEWER = re.compile(r"-(image|tts|audio|live|embedding|embed|computer-u
 #: prompt too -- and a review of a 136 KB diff took eleven minutes, past the 600-second
 #: timeout, where medium started in six seconds and finished in two and a half minutes.
 #: Low and medium answered a one-line prompt within ten seconds. AGY_MODEL can still name high.
-_EFFORT = {"low": 0, "high": 1, "medium": 2}
+#: xhigh is last, as slower than high. It must be listed: an unknown suffix counts as
+#: medium, and ``gemini-4-neon-xhigh`` then beat ``gemini-4-neon-medium`` on spelling.
+_EFFORT = {"xhigh": 0, "low": 1, "high": 2, "medium": 3}
+#: The default model family: picked over every other Gemini model, newer ones included,
+#: wherever ``agy models`` lists it. AGY_MODEL can still name another.
+_PREFERRED = "neon"
 
 
-def _agy_rank(slug: str) -> tuple[tuple[int, ...], int, int] | None:
+def _agy_rank(slug: str) -> tuple[bool, tuple[int, ...], int, int] | None:
     """How good a reviewer ``slug`` should be, or None if it is not a Gemini model.
 
     Gemini only: this slot exists to add a third provider family, and the Claude and
     GPT models agy also offers duplicate what slots 1, 2 and 4 already run. Nor a
     Gemini model that makes images, speech or embeddings rather than text. Among
-    Gemini models: newest version first; then tier, with Lite below Flash below
-    everything else (Pro, Argon, and whatever comes next); then reasoning effort, medium
-    above high above low (``_EFFORT``), a slug without one counting as medium.
+    Gemini models: Neon first (``_PREFERRED``); then newest version; then tier, with
+    Lite below Flash below everything else (Pro, Argon, and whatever comes next); then
+    reasoning effort, medium above high above low above xhigh (``_EFFORT``), a slug
+    without one counting as medium.
     """
     match = _GEMINI_VERSION.match(slug)
     if match is None or _NOT_A_REVIEWER.search(slug):
@@ -205,7 +211,7 @@ def _agy_rank(slug: str) -> tuple[tuple[int, ...], int, int] | None:
     rest = slug[match.end() :]
     tier = 0 if "lite" in rest else 1 if "flash" in rest else 2
     effort = _EFFORT.get(rest.rsplit("-", 1)[-1], _EFFORT["medium"])
-    return version, tier, effort
+    return _PREFERRED in rest.split("-"), version, tier, effort
 
 
 def best_agy_model(slugs: list[str]) -> str | None:

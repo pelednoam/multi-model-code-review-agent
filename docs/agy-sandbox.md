@@ -155,8 +155,8 @@ next backend.
   agy answer slot 3 when Hermes is not installed (with Hermes, Hermes answers it).
 - `MMCRA_AGY_STRICT_SOCKETS=1` (or `true`, `yes`, `on`): refuse every abstract socket
   that takes connections, whoever owns it, not only your own (see above).
-- `AGY_MODEL=<slug>`: run this model instead of the best Gemini model `agy models`
-  lists (no listing call is made).
+- `AGY_MODEL=<slug>`: run this model instead of Neon, or where `agy models` does not
+  list Neon, the best Gemini model it does (no listing call is made).
 - `MMCRA_SKIP_AGY_SANDBOX_CHECK=1` (or `true`, `yes`, `on`): run agy without the
   wrapper, on a host that is already a sandbox. `0`, or any other value, keeps the
   sandbox.

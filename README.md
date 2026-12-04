@@ -507,7 +507,7 @@ started as `bash scripts/run_full_review.sh`, so `command -v bash` should print 
   If you have paid quota and want Pro, set `GEMINI_MODEL=gemini-2.5-pro`
   in your shell before running the agent.
 - [Antigravity CLI](https://antigravity.google/docs/cli/headless/) (`agy`)
-  for Google's frontier models, e.g. Gemini 4 Argon, in the readability
+  for Google's frontier models, e.g. Gemini 4 Neon, in the readability
   slot. On by default wherever it is installed, ahead of the gemini CLI;
   `REVIEW_USE_AGY` set to anything but `1`/`true`/`yes`/`on` switches it off. A project
   that pinned Bedrock (`.use-hermes`, `--prefer-hermes`, or a "hermes review" /
@@ -518,15 +518,15 @@ started as `bash scripts/run_full_review.sh`, so `command -v bash` should print 
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   agy                                   # once, interactively: Google sign-in
   ```
-  The model is picked for you each run: the best Gemini model `agy models`
-  lists for your sign-in -- newest version, then Pro/Argon over Flash over
-  Lite, then medium effort over high over low -- and the run prints which
-  one. Medium, not high: Argon at high effort waited six to nine minutes
+  The model is picked for you each run: Neon, the default, if `agy models`
+  lists it for your sign-in, else the best Gemini model it does list --
+  newest version, then Pro/Argon over Flash over Lite. Either way medium
+  effort over high over low over xhigh, and the run prints which one. Medium, not high: Argon at high effort waited six to nine minutes
   before answering at all, and a review timed out. Claude and GPT
   models are passed over, because slots 1, 2 and 4 already cover those
   providers. Which models you get depends on your plan (Argon needs Google
-  AI Ultra or an eligible Gemini Enterprise plan); when it gets Argon, the
-  next run uses it. `AGY_MODEL=<slug>` overrides the pick.
+  AI Ultra or an eligible Gemini Enterprise plan). `AGY_MODEL=<slug>`
+  overrides the pick, e.g. to use Argon where Neon is also listed.
 
   **agy needs [bubblewrap](https://github.com/containers/bubblewrap)
   (`bwrap`), so Linux only.** agy cannot make itself read-only, so it runs

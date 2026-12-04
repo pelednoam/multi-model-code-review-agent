@@ -151,6 +151,25 @@ class TestAgyRouting(AgyCase):
             ),
             # With no medium listed, high is still above low.
             (["gemini-4-argon-low", "gemini-4-argon-high"], "gemini-4-argon-high"),
+            # Neon is the default, over any sibling and over a newer version; and xhigh
+            # is not medium (2026-12-04: it won the tie on spelling).
+            (
+                [
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-low",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-hydrogen-medium",
+                    "gemini-4-argon-medium",
+                    "gemini-pro-orchestrator-neon",
+                ],
+                "gemini-4-neon-medium",
+            ),
+            (["gemini-5-argon-medium", "gemini-4-neon-low"], "gemini-4-neon-low"),
+            (["gemini-4-neon-medium", "gemini-5-neon-medium"], "gemini-5-neon-medium"),
+            (["gemini-4-neon-xhigh", "gemini-4-neon-low"], "gemini-4-neon-low"),
+            (["gemini-4-neon-image", "gemini-4-carbon-low"], "gemini-4-carbon-low"),
             # The day the plan includes Argon: a newer version beats a higher effort.
             ([*AgyCase.LISTED, "gemini-4-argon"], "gemini-4-argon"),
             # Same version: Pro above Flash above Lite, whatever the effort.

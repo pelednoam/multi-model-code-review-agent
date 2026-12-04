@@ -169,6 +169,24 @@ class TestAgyRouting(AgyCase):
             (["gemini-5-argon-medium", "gemini-4-neon-low"], "gemini-4-neon-low"),
             (["gemini-4-neon-medium", "gemini-5-neon-medium"], "gemini-5-neon-medium"),
             (["gemini-4-neon-xhigh", "gemini-4-neon-low"], "gemini-4-neon-low"),
+            # A slow effort loses to anything faster, Neon's included; max is slowest.
+            (["gemini-4-neon-xhigh", "gemini-4-argon-medium"], "gemini-4-argon-medium"),
+            (["gemini-4-neon-max", "gemini-4-neon-xhigh"], "gemini-4-neon-xhigh"),
+            (["gemini-5-argon-max", "gemini-4-neon-xhigh"], "gemini-4-neon-xhigh"),
+            # Neon of any tier: the family asked for beats Pro/Argon.
+            (
+                ["gemini-4-argon-medium", "gemini-4-neon-flash-low"],
+                "gemini-4-neon-flash-low",
+            ),
+            # Neon only as the family, straight after the version.
+            (
+                ["gemini-4-pro-orchestrator-neon", "gemini-4-carbon-low"],
+                "gemini-4-pro-orchestrator-neon",
+            ),
+            (
+                ["gemini-4-pro-orchestrator-neon", "gemini-4-neon-low"],
+                "gemini-4-neon-low",
+            ),
             (["gemini-4-neon-image", "gemini-4-carbon-low"], "gemini-4-carbon-low"),
             # The day the plan includes Argon: a newer version beats a higher effort.
             ([*AgyCase.LISTED, "gemini-4-argon"], "gemini-4-argon"),

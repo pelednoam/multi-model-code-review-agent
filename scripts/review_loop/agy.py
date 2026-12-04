@@ -83,11 +83,11 @@ def agy_model_choice(also_hide: tuple[Path, ...] = ()) -> tuple[str | None, str]
     """The model agy runs -- ``AGY_MODEL`` if set, else the best one this account
     lists -- and how it was chosen, in words.
 
-    Not a hard-coded default. Which slugs exist depends on the Google plan behind the
-    sign-in and changes with releases, and an unknown slug is an error rather than a
-    fallback -- so a fixed default would fail on any machine that lacks it. Asking
-    ``agy models`` instead picks what this machine actually has: Neon, the default
-    (``_PREFERRED``), where the plan lists it, else the newest Gemini model there is.
+    A default family, not a hard-coded slug. Which slugs exist depends on the Google
+    plan behind the sign-in and changes with releases, and an unknown slug is an error
+    rather than a fallback -- so a fixed slug would fail on any machine that lacks it.
+    Asking ``agy models`` instead picks what this machine actually has: Neon
+    (``_PREFERRED``) only where the plan lists it, else the newest Gemini model there is.
     """
     explicit = os.environ.get("AGY_MODEL")
     if explicit:
@@ -182,24 +182,29 @@ _NOT_A_REVIEWER = re.compile(r"-(image|tts|audio|live|embedding|embed|computer-u
 #: prompt too -- and a review of a 136 KB diff took eleven minutes, past the 600-second
 #: timeout, where medium started in six seconds and finished in two and a half minutes.
 #: Low and medium answered a one-line prompt within ten seconds. AGY_MODEL can still name high.
-#: xhigh is last, as slower than high. It must be listed: an unknown suffix counts as
-#: medium, and ``gemini-4-neon-xhigh`` then beat ``gemini-4-neon-medium`` on spelling.
-_EFFORT = {"xhigh": 0, "low": 1, "high": 2, "medium": 3}
-#: The default model family: picked over every other Gemini model, newer ones included,
-#: wherever ``agy models`` lists it. AGY_MODEL can still name another.
+#: Every level ``agy --effort`` takes. A last word that is none of them is no effort
+#: (``gemini-4-argon``) and counts as medium: before xhigh was listed here,
+#: ``gemini-4-neon-xhigh`` beat ``gemini-4-neon-medium`` on spelling.
+_EFFORT = {"max": 0, "xhigh": 1, "low": 2, "high": 3, "medium": 4}
+#: Slower than high, which already timed out: picked only when nothing else is listed,
+#: whatever its family or version.
+_SLOW = frozenset({"xhigh", "max"})
+#: The default model family, named straight after the version (``gemini-4-neon-*``):
+#: picked over every other Gemini model, newer ones and Pro/Argon included, wherever
+#: ``agy models`` lists it at an effort that is not slow. AGY_MODEL can still name another.
 _PREFERRED = "neon"
 
 
-def _agy_rank(slug: str) -> tuple[bool, tuple[int, ...], int, int] | None:
+def _agy_rank(slug: str) -> tuple[bool, bool, tuple[int, ...], int, int] | None:
     """How good a reviewer ``slug`` should be, or None if it is not a Gemini model.
 
     Gemini only: this slot exists to add a third provider family, and the Claude and
     GPT models agy also offers duplicate what slots 1, 2 and 4 already run. Nor a
     Gemini model that makes images, speech or embeddings rather than text. Among
-    Gemini models: Neon first (``_PREFERRED``); then newest version; then tier, with
-    Lite below Flash below everything else (Pro, Argon, and whatever comes next); then
-    reasoning effort, medium above high above low above xhigh (``_EFFORT``), a slug
-    without one counting as medium.
+    Gemini models: a slow effort last (``_SLOW``); then Neon (``_PREFERRED``), of any
+    tier; then newest version; then tier, with Lite below Flash below everything else
+    (Pro, Argon, and whatever comes next); then reasoning effort, medium above high
+    above low above xhigh above max (``_EFFORT``), a slug without one counting as medium.
     """
     match = _GEMINI_VERSION.match(slug)
     if match is None or _NOT_A_REVIEWER.search(slug):
@@ -210,8 +215,9 @@ def _agy_rank(slug: str) -> tuple[bool, tuple[int, ...], int, int] | None:
         version = version[:-1]
     rest = slug[match.end() :]
     tier = 0 if "lite" in rest else 1 if "flash" in rest else 2
-    effort = _EFFORT.get(rest.rsplit("-", 1)[-1], _EFFORT["medium"])
-    return _PREFERRED in rest.split("-"), version, tier, effort
+    words = rest.split("-")
+    effort = _EFFORT.get(words[-1], _EFFORT["medium"])
+    return words[-1] not in _SLOW, words[1:2] == [_PREFERRED], version, tier, effort
 
 
 def best_agy_model(slugs: list[str]) -> str | None:

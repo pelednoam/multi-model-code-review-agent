@@ -80,8 +80,9 @@ def agy_unsandboxed() -> bool:
 
 
 def agy_model_choice(also_hide: tuple[Path, ...] = ()) -> tuple[str | None, str]:
-    """The model agy runs -- ``AGY_MODEL`` if set, else the best one this account
-    lists -- and how it was chosen, in words.
+    """The model agy runs -- ``AGY_MODEL`` if set, else Neon if this account lists it
+    at an effort that is not slow, else the best Gemini model it lists -- and how it
+    was chosen, in words.
 
     A default family, not a hard-coded slug. Which slugs exist depends on the Google
     plan behind the sign-in and changes with releases, and an unknown slug is an error

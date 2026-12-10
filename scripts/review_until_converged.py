@@ -126,12 +126,13 @@ def _describe_results(results: list[dict[str, Any] | None], n_lines: int) -> str
 
 
 def _fixed_paths(
-    before: dict[str, str], repo: Path, round_dir: Path
-) -> list[str] | None:
-    """What the merge agent changed that --auto-commit may commit, or None if git
-    could not say. A file someone else had already changed is left out, and named."""
+    before: dict[str, str], repo: Path, session_dir: Path
+) -> dict[str, str] | None:
+    """What the merge agent changed that --auto-commit may commit, each with what it
+    holds now, or None if git could not say. A file someone else had already changed
+    is left out, and named."""
     try:
-        own, shared = own_changes(before, repo, round_dir.parent)
+        own, shared = own_changes(before, repo, session_dir)
     except GitStateError as e:
         print(f"\nCannot tell what the fix changed ({e}) -- stopping.")
         return None
@@ -198,8 +199,9 @@ def _run_one_round(
     if touched and not report_only:
         # Before anything else ends the round -- converged, incomplete, stuck -- as well
         # as before the fixes: a round in which a reviewer wrote to the tree is not a
-        # clean bill, and the merge agent, the gate and --auto-commit's `git add -A`
-        # would have built on, run and pushed what it wrote. Its findings and outputs
+        # clean bill, and the merge agent, the gate and --auto-commit (which commits
+        # what changed while the merge agent ran) would have built on, run and pushed
+        # what it wrote. Its findings and outputs
         # are written all the same, above.
         print(
             "\nABORT: the reviewers changed the working tree; not converging, applying "
@@ -278,7 +280,7 @@ def _run_one_round(
     if not apply_fixes(blocking, round_dir, backends, repo):
         print("\nMerge agent failed -- stopping.")
         return 3, current_fp
-    fixed_paths = _fixed_paths(before_fix, repo, round_dir) if auto_commit else []
+    fixed_paths = _fixed_paths(before_fix, repo, session_dir) if auto_commit else {}
     if fixed_paths is None:
         return 5, current_fp
 
@@ -325,7 +327,9 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
     parser.add_argument("--max-rounds", type=int, default=5)
     parser.add_argument(
-        "--auto-commit", action="store_true", help="Commit and push after each round"
+        "--auto-commit",
+        action="store_true",
+        help="Commit and push what the merge agent changed, after each round",
     )
     parser.add_argument("--review-dir", type=Path, default=None)
     parser.add_argument(
@@ -420,6 +424,8 @@ def main() -> int:
 
     previous_fp: set[FindingKey] = set()
     context = round_context(args.report_only)
+    # What every reviewer was told, kept with what they answered.
+    (session_dir / "context.txt").write_text(context + "\n")
 
     for round_num in range(1, args.max_rounds + 1):
         exit_code, previous_fp = _run_one_round(

@@ -9,6 +9,7 @@ changes under its own "apply fixes" message.
 from __future__ import annotations
 
 import io
+import json
 import os
 import signal
 import subprocess
@@ -21,6 +22,7 @@ import pytest
 
 import scripts.review_until_converged as loop
 from scripts.review_loop import git_ops
+from scripts.review_loop.merge_agent import files_written
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -62,6 +64,32 @@ def _their_work(repo: Path) -> None:
     (repo / "their-new.txt").write_text("untracked\n")
     (repo / "staged.txt").write_text("their staged edit\n")
     _git(repo, "add", "staged.txt")
+
+
+def _transcript(round_dir: Path, *wrote: Path, tool: str = "Edit") -> None:
+    """The merge agent's transcript, as claude's stream-json writes it."""
+    events = [
+        {"type": "system", "subtype": "init"},
+        *(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "fixing"},
+                        {"type": "tool_use", "name": tool, "input": {"file_path": str(p)}},
+                    ]
+                },
+            }
+            for p in wrote
+        ),
+        {"type": "assistant", "message": {"content": [{"type": "tool_use",
+            "name": "Read", "input": {"file_path": "/read/only.txt"}}]}},
+        "not an event",
+        {"type": "result", "subtype": "success"},
+    ]  # fmt: skip
+    (round_dir / "merge-output.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\nnot json\n"
+    )
 
 
 def _own(repo: Path, before: dict[str, str]) -> dict[str, str]:
@@ -129,8 +157,8 @@ def test_the_session_directory_is_not_a_change(tmp_path: Path) -> None:
     before = git_ops.tree_state(repo)
     (session / "merge-prompt.md").write_text("prompt\n")
     (repo / "fixed.txt").write_text("fixed\n")
-    own, shared = git_ops.own_changes(before, repo, session)
-    assert (list(own), shared) == (["fixed.txt"], [])
+    own, shared, foreign = git_ops.own_changes(before, repo, session)
+    assert (list(own), shared, foreign) == (["fixed.txt"], [], [])
 
 
 def test_a_file_already_changed_is_not_committed(tmp_path: Path) -> None:
@@ -140,7 +168,7 @@ def test_a_file_already_changed_is_not_committed(tmp_path: Path) -> None:
     before = git_ops.tree_state(repo)
     (repo / "theirs.txt").write_text("their edit\nand the fix\n")
     (repo / "fixed.txt").write_text("fixed\n")
-    own, shared = git_ops.own_changes(before, repo, tmp_path / "session")
+    own, shared, _ = git_ops.own_changes(before, repo, tmp_path / "session")
     assert (list(own), shared) == (["fixed.txt"], ["theirs.txt"])
 
     assert git_ops.commit_and_push(1, 2, repo, own)
@@ -231,7 +259,10 @@ def test_the_loop_names_what_it_leaves_out(
     _their_work(repo)
     before = git_ops.tree_state(repo)
     (repo / "theirs.txt").write_text("both\n")
-    assert loop._fixed_paths(before, repo, tmp_path / "session") == {}
+    round_dir = tmp_path / "session" / "round-1"
+    round_dir.mkdir(parents=True)
+    _transcript(round_dir, repo / "theirs.txt")
+    assert loop._fixed_paths(before, repo, round_dir.parent, round_dir) == ({}, False)
     assert "theirs.txt" in capsys.readouterr().out
 
 
@@ -315,6 +346,103 @@ def test_a_glob_character_in_a_path_is_a_name(tmp_path: Path) -> None:
     assert _committed(repo) == ["*.txt"]
 
 
+def test_a_file_the_merge_agent_did_not_write_is_not_committed(
+    tmp_path: Path,
+) -> None:
+    # Clean before, changed while the fix ran -- by another session, not the agent.
+    repo = _repo(tmp_path)
+    before = git_ops.tree_state(repo)
+    (repo / "fixed.txt").write_text("fixed\n")
+    (repo / "theirs.txt").write_text("written meanwhile\n")
+    own, shared, foreign = git_ops.own_changes(
+        before, repo, tmp_path / "session", {"fixed.txt"}
+    )
+    assert (list(own), shared, foreign) == (["fixed.txt"], [], ["theirs.txt"])
+
+
+def test_the_files_written_are_read_from_the_transcript(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub").mkdir()
+    _transcript(tmp_path, repo / "fixed.txt", repo / "sub" / "new.txt", tool="Write")
+    assert files_written(tmp_path, repo) == {"fixed.txt", "sub/new.txt"}
+    assert files_written(tmp_path / "none", repo) is None
+
+
+def test_an_unreadable_transcript_commits_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo(tmp_path)
+    before = git_ops.tree_state(repo)
+    (repo / "fixed.txt").write_text("fixed\n")
+    round_dir = tmp_path / "session" / "round-1"
+    round_dir.mkdir(parents=True)
+    assert loop._fixed_paths(before, repo, round_dir.parent, round_dir) == ({}, False)
+    assert "transcript cannot be read" in capsys.readouterr().out
+
+
+def test_a_repo_below_the_top_of_its_work_tree(tmp_path: Path) -> None:
+    # git status names paths from the top; ls-files and pathspecs from the cwd.
+    repo = _repo(tmp_path)
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "mod.py").write_text("x = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "pkg")
+    _git(repo, "push", "-q")
+    before = git_ops.tree_state(repo / "pkg")
+    (repo / "pkg" / "mod.py").write_text("x = 2\n")
+    fixed = _own(repo / "pkg", before)
+    assert list(fixed) == ["pkg/mod.py"]
+
+    assert git_ops.commit_and_push(1, 1, repo / "pkg", fixed)
+    assert _committed(repo) == ["pkg/mod.py"]
+    assert _pushed(repo)
+
+
+def test_a_link_loop_does_not_stop_the_round(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    before = git_ops.tree_state(repo)
+    (repo / "a").symlink_to("b")
+    (repo / "b").symlink_to("a")
+    assert sorted(_own(repo, before)) == ["a", "b"]
+
+
+def test_a_deletion_already_staged_is_committed(tmp_path: Path) -> None:
+    # In HEAD only: not staged again, which git refuses, but committed.
+    repo = _repo(tmp_path)
+    before = git_ops.tree_state(repo)
+    _git(repo, "rm", "-q", "old.txt")
+    fixed = _own(repo, before)
+    assert list(fixed) == ["old.txt"]
+
+    assert git_ops.commit_and_push(1, 1, repo, fixed)
+    assert "old.txt" not in _git(repo, "ls-tree", "--name-only", "HEAD").split()
+
+
+def test_with_anything_left_out_the_commit_stays_local(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # It holds only part of what the gate passed: pushed, it is untested as a whole.
+    repo = _repo(tmp_path)
+    (repo / "fixed.txt").write_text("fixed\n")
+    assert git_ops.commit_and_push(1, 1, repo, _own(repo, {}), push=False)
+    assert _committed(repo) == ["fixed.txt"]
+    assert not _pushed(repo)
+    assert "not pushed" in capsys.readouterr().out
+
+
+def test_a_branch_with_no_upstream_is_not_pushed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Nothing to measure what a push would send against.
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    (repo / "fixed.txt").write_text("fixed\n")
+    assert git_ops.commit_and_push(1, 1, repo, _own(repo, {}))
+    assert _committed(repo) == ["fixed.txt"]
+    assert "no upstream" in capsys.readouterr().out
+    assert "topic" not in _git(repo, "ls-remote", "--heads", "origin")
+
+
 class TestTheRound:
     """--auto-commit's place in a round: a git that cannot list the tree stops it."""
 
@@ -361,6 +489,7 @@ class TestTheRound:
             tmp_path,
             tree_state=mock.Mock(return_value={}),
             apply_fixes=mock.Mock(return_value=True),
+            work_tree=mock.Mock(return_value=tmp_path),
             own_changes=failed,
             commit_and_push=commit,
         )

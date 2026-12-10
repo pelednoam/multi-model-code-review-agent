@@ -3236,3 +3236,12 @@ class TestRoundContext:
         monkeypatch.setenv("REVIEW_CONTEXT", " Review the auth changes. ")
         assert self._context(report_only=True) == "Review the auth changes."
         assert "Review the auth changes." in capsys.readouterr().out
+
+    def test_it_is_one_line_and_capped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setenv("REVIEW_CONTEXT", "line one\n\nline two " + "x" * 2000)
+        said = self._context(report_only=True)
+        assert said.startswith("line one line two ")
+        assert len(said) == 1000
+        assert "cut to its first 1000" in capsys.readouterr().out

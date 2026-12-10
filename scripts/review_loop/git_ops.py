@@ -3,29 +3,26 @@
 This used to run ``git add -A`` and commit the whole tree. A tree is often shared:
 other sessions edit it at the same time and leave their work uncommitted, so
 ``--auto-commit`` committed and pushed their half-finished changes under a "Round N:
-apply fixes" message. The loop knows what it changed -- the merge agent's edits,
-measured by ``tree_state`` before and after it runs -- so it stages and commits those
-paths and nothing else (``git commit --only``, so even another session's staged files
-stay out of the commit), and pushes only when that commit is all there is to push.
+apply fixes" message. Now it commits a path only if it changed while the merge agent
+ran (``tree_state`` before and after) and the agent's own tools wrote it
+(``merge_agent.files_written``), with ``git commit --only``, so another session's
+staged files stay out too.
 
-What it cannot tell apart is two writers of one file. A file that already had
-uncommitted changes when the merge agent started is left uncommitted, with a warning,
-rather than committed whole with someone else's edits in it (``own_changes``); so is
-one that changed again after the fix, while the gate ran (``commit_and_push``). A
-file another session changes while the merge agent runs looks like the agent's.
+Left out, and named: a file that already had uncommitted changes when the agent
+started (committed whole, it would carry someone else's edits), one that changed but
+that the agent did not write, and one that changed again while the gate ran. With
+anything left out, the commit holds only part of what the gate passed, so it stays
+local; it is pushed only when it is all the branch has that its upstream lacks.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from .config import GIT
 from .tamper import fingerprint
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 #: --literal-pathspecs: a path is a name, never a glob that could widen the commit.
 _GIT = [GIT, "--literal-pathspecs"]
@@ -35,6 +32,8 @@ _PATHS_ON_STDIN = ["--pathspec-from-file=-", "--pathspec-file-nul"]
 #: Above this, a file's size, mode and mtime stand for its content: it is listed
 #: twice a round, and a large untracked build artefact was hashed whole each time.
 _HASHED_UP_TO = 16 << 20
+#: What a path holds when git lists it as unchanged.
+_CLEAN = "<clean>"
 
 
 class GitStateError(RuntimeError):
@@ -55,6 +54,8 @@ def _git(args: list[str], repo: Path, paths: list[str] | None = None) -> str:
         stdin=subprocess.DEVNULL if stdin is None else None,
         capture_output=True,
         check=False,
+        # Nobody is there to answer a prompt for credentials: fail instead of waiting.
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     if done.returncode != 0:
         why = os.fsdecode(done.stderr).strip()
@@ -66,11 +67,18 @@ def _content(path: Path) -> str:
     """What ``path`` holds, as the tamper check fingerprints it: content and mode (a
     fix that only makes a script executable is a change), a link's target, a pipe
     without opening it, a submodule by what is under it."""
+    # The size of what is read: a link is fingerprinted through to its target.
     try:
-        large = path.lstat().st_size > _HASHED_UP_TO
-    except OSError:
+        large = path.stat().st_size > _HASHED_UP_TO
+    except (OSError, RuntimeError):  # dangling, a loop of links
         large = False
     return fingerprint(path, cheap=large)
+
+
+def work_tree(repo: Path) -> Path:
+    """The top of the work tree ``repo`` is in. Every path git lists is relative to it,
+    and --repo may name a directory below it."""
+    return Path(_git(["rev-parse", "--show-toplevel"], repo).strip())
 
 
 def tree_state(repo: Path) -> dict[str, str]:
@@ -81,6 +89,7 @@ def tree_state(repo: Path) -> dict[str, str]:
     old one in the commit. Git reports one in either column: staged (``R ``), or in
     the worktree, for a file added with ``git add -N`` (`` R``).
     """
+    repo = work_tree(repo)
     out = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo)
     entries = out.split("\0")
     state: dict[str, str] = {}
@@ -107,25 +116,38 @@ def paths_changed(before: dict[str, str], after: dict[str, str]) -> list[str]:
 
 
 def own_changes(
-    before: dict[str, str], repo: Path, session: Path
-) -> tuple[dict[str, str], list[str]]:
+    before: dict[str, str],
+    repo: Path,
+    session: Path,
+    written: set[str] | None = None,
+) -> tuple[dict[str, str], list[str], list[str]]:
     """What changed in ``repo`` since ``before``: the loop's own, each with what it
-    holds now, and the shared.
+    holds now; the shared; and the foreign.
 
-    Shared: files that already had uncommitted changes in ``before``. Committing one
-    commits it whole, someone else's edits included, so it is not committed. Neither
-    has the loop's session directory, where the merge agent's prompt and output are
-    written when it sits inside the repository.
+    Shared: files that already had uncommitted changes in ``before``. Foreign: files
+    that changed but are not in ``written``, the files the merge agent wrote (None:
+    not known, and nothing is foreign). Neither is committed. None of them has the
+    loop's session directory, where the merge agent's prompt and output are written
+    when it sits inside the repository.
     """
-    session = session.resolve()
-    after = tree_state(repo)
+    top = work_tree(repo)
+    session = Path(os.path.abspath(session.resolve()))
+    after = tree_state(top)
+    # Compared as names, not followed: a loop of links the agent wrote raised here.
     changed = [
         p
         for p in paths_changed(before, after)
-        if not (repo / p).resolve().is_relative_to(session)
+        if not Path(os.path.abspath(top / p)).is_relative_to(session)
     ]
-    own = {p: after.get(p, "<clean>") for p in changed if p not in before}
-    return own, [p for p in changed if p in before]
+    shared = [p for p in changed if p in before]
+    foreign = [
+        p
+        for p in changed
+        if p not in before and written is not None and p not in written
+    ]
+    left_out = {*shared, *foreign}
+    own = {p: after.get(p, _CLEAN) for p in changed if p not in left_out}
+    return own, shared, foreign
 
 
 def _empty_tree(repo: Path) -> str:
@@ -133,10 +155,14 @@ def _empty_tree(repo: Path) -> str:
 
 
 def commit_and_push(
-    round_num: int, n_fixes: int, repo: Path, fixed: dict[str, str]
+    round_num: int,
+    n_fixes: int,
+    repo: Path,
+    fixed: dict[str, str],
+    push: bool = True,
 ) -> bool:
-    """Commit and push ``fixed`` (what the loop itself changed, with what each held
-    then) and nothing else.
+    """Commit ``fixed`` (what the loop itself changed, with what each held then) and
+    nothing else; and push it, if ``push`` and nothing more was left out here.
 
     A path that changed again since -- the gate's tests wrote to it -- is left out:
     what is committed is what the merge agent wrote. Each path left is staged if it
@@ -146,28 +172,23 @@ def commit_and_push(
     rather than failing the round.
     """
     try:
-        paths = _unchanged_since(fixed, repo)
+        top = work_tree(repo)
+        paths, moved = _unchanged_since(fixed, top)
         if paths:
-            has_head = _has_head(repo)
-            index = set(_git(["ls-files", "-z"], repo).split("\0"))
-            head = (
-                set(
-                    _git(["ls-tree", "-r", "-z", "--name-only", "HEAD"], repo).split(
-                        "\0"
-                    )
-                )
-                if has_head
-                else set()
-            )
-            stage = [p for p in paths if p in index or os.path.lexists(repo / p)]
-            paths = [p for p in paths if p in head or p in stage]
+            has_head = _has_head(top)
+            index = set(_git(["ls-files", "-z"], top).split("\0"))
+            listing = ["ls-tree", "-r", "-z", "--name-only", "HEAD"]
+            head = set(_git(listing, top).split("\0")) if has_head else set()
+            stage = [p for p in paths if p in index or os.path.lexists(top / p)]
+            staging = set(stage)
+            paths = [p for p in paths if p in head or p in staging]
             if stage:
-                _git(["add", "-A"], repo, stage)
+                _git(["add", "-A"], top, stage)
             # --no-renames: a rename is listed as its new path alone, and the old
             # one would be dropped here.
-            base = "HEAD" if has_head else _empty_tree(repo)
+            base = "HEAD" if has_head else _empty_tree(top)
             listing = ["diff", "--cached", "--no-renames", "--name-only", "-z", base]
-            staged = set(_git(listing, repo).split("\0"))
+            staged = set(_git(listing, top).split("\0"))
             paths = [p for p in paths if p in staged]
         if not paths:
             print(f"  Nothing to commit after round {round_num}")
@@ -177,22 +198,30 @@ def commit_and_push(
             "Applied by merge agent (clean context).\n\n"
             "Co-Authored-By: review-loop <noreply@anthropic.com>"
         )
-        _git(["commit", "-m", msg, "--only"], repo, paths)
-        return _push(repo)
+        _git(["commit", "-m", msg, "--only"], top, paths)
+        if not push or moved:
+            print(
+                "  Committed, not pushed: files the fix changed were left out, so the"
+                " commit holds only part of what the gate passed"
+            )
+            return True
+        return _push(top)
     except GitStateError as e:
         print(f"  Commit failed: {e}")
         return False
 
 
-def _unchanged_since(fixed: dict[str, str], repo: Path) -> list[str]:
-    """The paths in ``fixed`` that still hold what they held after the fix."""
+def _unchanged_since(fixed: dict[str, str], top: Path) -> tuple[list[str], list[str]]:
+    """The paths in ``fixed`` that still hold what they held after the fix, and those
+    that do not."""
     if not fixed:
-        return []
-    now = tree_state(repo)
-    moved = [p for p, held in fixed.items() if now.get(p, "<clean>") != held]
+        return [], []
+    now = tree_state(top)
+    moved = [p for p, held in fixed.items() if now.get(p, _CLEAN) != held]
     if moved:
         print(f"  Not committed, changed again after the fix: {', '.join(moved)}")
-    return [p for p in fixed if p not in moved]
+    gone = set(moved)
+    return [p for p in fixed if p not in gone], moved
 
 
 def _has_head(repo: Path) -> bool:
@@ -203,31 +232,32 @@ def _has_head(repo: Path) -> bool:
     return True
 
 
-def _push(repo: Path) -> bool:
-    """Push the round's commit, if it is all a push would send.
+def _push(top: Path) -> bool:
+    """Push the round's commit to the branch's upstream, if it is all a push would send.
 
-    A bare push sends every commit the branch has that its upstream lacks, and in a
-    shared tree some may be another session's, not yet meant to go. Then the commit
-    stays local, and the run says so. A branch with no upstream is pushed as before.
+    A push sends every commit the branch has that its upstream lacks, and in a shared
+    tree some may be another session's, not yet meant to go. Then the commit stays
+    local, and the run says so. So it does with no upstream to measure against.
     """
     try:
-        ahead = _git(["rev-list", "--count", "@{upstream}..HEAD"], repo).strip()
+        branch = _git(["symbolic-ref", "--short", "HEAD"], top).strip()
+        remote = _git(["config", f"branch.{branch}.remote"], top).strip()
+        merge = _git(["config", f"branch.{branch}.merge"], top).strip()
+        ahead = _git(["rev-list", "--count", "@{upstream}..HEAD"], top).strip()
     except GitStateError:
-        ahead = "1"
+        print("  Committed, not pushed: the branch has no upstream to push to")
+        return True
     if ahead != "1":
         print(
             f"  Committed, not pushed: the branch is {ahead} commits ahead of its"
             " upstream, and the others are not this round's"
         )
         return True
-    push = subprocess.run(
-        [GIT, "push"],
-        cwd=repo,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        check=False,
-    )
-    if push.returncode != 0:
-        print(f"  Push failed: {os.fsdecode(push.stderr)}")
+    try:
+        # This branch to its upstream, by name: a bare push follows push.default,
+        # which can name other branches.
+        _git(["push", remote, f"HEAD:{merge}"], top)
+    except GitStateError as e:
+        print(f"  Push failed: {e}")
         return False
     return True

@@ -69,7 +69,13 @@ from scripts.review_loop import (  # noqa: E402
 )
 # As _run: the name this shim has always exported, which importers of it still use.
 from scripts.review_loop.config import GIT  # noqa: E402
-from scripts.review_loop.git_ops import GitStateError, own_changes, tree_state  # noqa: E402
+from scripts.review_loop.git_ops import (  # noqa: E402
+    GitStateError,
+    own_changes,
+    tree_state,
+    work_tree,
+)
+from scripts.review_loop.merge_agent import files_written  # noqa: E402
 from scripts.review_loop.proc import run as _run  # noqa: E402
 
 __all__ = [
@@ -126,20 +132,33 @@ def _describe_results(results: list[dict[str, Any] | None], n_lines: int) -> str
 
 
 def _fixed_paths(
-    before: dict[str, str], repo: Path, session_dir: Path
-) -> dict[str, str] | None:
+    before: dict[str, str], repo: Path, session_dir: Path, round_dir: Path
+) -> tuple[dict[str, str], bool] | None:
     """What the merge agent changed that --auto-commit may commit, each with what it
-    holds now, or None if git could not say. A file someone else had already changed
-    is left out, and named."""
+    holds now, and whether that is all the fix changed; or None if git could not say.
+
+    Only files its own tools wrote: one that changed while it ran but that it did not
+    write is someone else's, and so is one that had already changed before. Each left
+    out is named. With its transcript unreadable, nothing is known to be its doing.
+    """
     try:
-        own, shared = own_changes(before, repo, session_dir)
+        top = work_tree(repo)
+        written = files_written(round_dir, top)
+        own, shared, foreign = own_changes(before, repo, session_dir, written or set())
     except GitStateError as e:
         print(f"\nCannot tell what the fix changed ({e}) -- stopping.")
         return None
+    if written is None:
+        print("  Not to be committed: the merge agent's transcript cannot be read")
     if shared:
         # Committed whole, each would carry another writer's uncommitted edits.
         print(f"  Not to be committed: changed before the fix too: {', '.join(shared)}")
-    return own
+    if foreign:
+        print(
+            "  Not to be committed: changed while the fix ran, not by the merge"
+            f" agent: {', '.join(foreign)}"
+        )
+    return own, not (shared or foreign)
 
 
 def _run_one_round(
@@ -280,9 +299,14 @@ def _run_one_round(
     if not apply_fixes(blocking, round_dir, backends, repo):
         print("\nMerge agent failed -- stopping.")
         return 3, current_fp
-    fixed_paths = _fixed_paths(before_fix, repo, session_dir) if auto_commit else {}
-    if fixed_paths is None:
+    fixed = (
+        _fixed_paths(before_fix, repo, session_dir, round_dir)
+        if auto_commit
+        else ({}, True)
+    )
+    if fixed is None:
         return 5, current_fp
+    fixed_paths, all_of_it = fixed
 
     gate_ok, gate_output = run_gate(repo)
     (round_dir / "gate-output.txt").write_text(gate_output)
@@ -294,11 +318,17 @@ def _run_one_round(
         return 4, current_fp
     print("Gate (lint + format + mypy + tests) pass.")
 
-    if auto_commit and not commit_and_push(round_num, len(blocking), repo, fixed_paths):
+    if auto_commit and not commit_and_push(
+        round_num, len(blocking), repo, fixed_paths, push=all_of_it
+    ):
         print("Commit/push failed -- stopping.")
         return 5, current_fp
 
     return None, current_fp
+
+
+#: The longest REVIEW_CONTEXT taken.
+_CONTEXT_MAX = 1000
 
 
 def round_context(report_only: bool) -> str:
@@ -306,9 +336,14 @@ def round_context(report_only: bool) -> str:
 
     ``REVIEW_CONTEXT`` replaces it, so a caller can brief a round without editing this
     file. It is trusted text in every prompt, so the run prints it when it is used: a
-    stale export would otherwise change the reviews unseen. Blank counts as unset.
+    stale export would otherwise change the reviews unseen. Blank counts as unset. One
+    line, as the briefing it replaces, and no longer than ``_CONTEXT_MAX``: a pasted
+    document is not a briefing.
     """
-    override = os.environ.get("REVIEW_CONTEXT", "").strip()
+    override = " ".join(os.environ.get("REVIEW_CONTEXT", "").split())
+    if len(override) > _CONTEXT_MAX:
+        print(f"REVIEW_CONTEXT cut to its first {_CONTEXT_MAX} characters")
+        override = override[:_CONTEXT_MAX]
     if override:
         print(f"REVIEW_CONTEXT replaces the round briefing: {override!r}")
         return override

@@ -219,7 +219,10 @@ own.
 |     (separate Claude Code session; sees only the findings)       |
 |  5. mandatory gate: ruff check + ruff format + mypy + pytest     |
 |  6. auto-commit if --auto-commit: only files the merge agent     |
-|     changed; one already changed before it ran is left out       |
+|     wrote; one already changed before it ran, changed by someone |
+|     else meanwhile, or changed again by the gate is left out --  |
+|     and then the commit stays local; pushed only when it is all  |
+|     the branch has that its upstream lacks                       |
 +------------------------------------------------------------------+
 ```
 
@@ -227,7 +230,7 @@ Each step writes evidence under `data/reviews/<timestamp>_<branch>/round-N/`:
 
 - `audit.json` -- preflight output
 - `prompt-{1..4}.txt` + `result-{1..4}.json` -- reviewer prompts and parsed findings
-- `merge-prompt.txt` + `merge-output.json` -- what the merge agent saw and did
+- `merge-prompt.txt` + `merge-output.jsonl` -- what the merge agent saw and did (its transcript: the files its tools wrote are the ones `--auto-commit` may commit)
 - `gate-output.txt` -- combined output of all four gate steps
 - `convergence.json` -- diff vs previous round (new / repeated / resolved findings)
 
@@ -395,7 +398,7 @@ shells' startup files. That does not make fix mode safe on a branch you
 would not run: the findings it applies come from reviewing that branch,
 the gate then runs the project's tests -- which it may have just
 edited -- and a commit runs the project's hooks; with `--auto-commit` the
-loop pushes whatever the agent wrote. It may not edit CI workflow files,
+loop commits what the agent wrote, and usually pushes it. It may not edit CI workflow files,
 but CI runs project files it can edit (a Makefile, tox.ini, package.json,
 conftest.py), so a pushed fix can run in CI with CI's secrets. Run
 fix mode, like the tests, only on code you trust; `--report-only` runs no
@@ -424,11 +427,13 @@ Common patterns:
 | CI gate enforcement only | use the loop with `--max-rounds 1`; the gate runs unconditionally |
 | Long autonomous session | `--max-rounds 10 --auto-commit` |
 
-`REVIEW_CONTEXT=<text>` replaces the one-line briefing every reviewer gets
+`REVIEW_CONTEXT=<text>` (the convergence loop only; full mode's runner does
+not read it) replaces the one-line briefing every reviewer in the loop gets
 ("Autonomous review. Find and report all issues; a person will fix them." with
-`--report-only`, "...Find and fix all issues until convergence." without). It
-is read as an instruction, not as data, so the run prints it whenever it is
-set; blank counts as unset.
+`--report-only`, "Autonomous review loop. Find and fix all issues until
+convergence." without). It is read as an instruction, not as data, so the run
+prints it whenever it is set and keeps it in the session's `context.txt`. It
+is taken as one line of at most 1000 characters; blank counts as unset.
 
 ### When to use which mode
 
@@ -723,17 +728,15 @@ the one blocking finding and applies its `suggested_fix` verbatim:
 - Creates `tests/utils/test_parse_duration.py` with four tests
 - Edits `src/utils/parse_duration.py` to raise `ValueError` on unknown units
 
-It writes `merge-output.json`:
+Its transcript goes to `merge-output.jsonl`, one event a line. Its two
+writes are in it as tool calls, which is how `--auto-commit` knows these
+two files are the fix:
 
 ```json
-{
-  "fixes_applied": 1,
-  "fixes_skipped": 0,
-  "files_changed": [
-    "src/utils/parse_duration.py",
-    "tests/utils/test_parse_duration.py"
-  ]
-}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write",
+  "input": {"file_path": "/repo/tests/utils/test_parse_duration.py", "...": "..."}}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit",
+  "input": {"file_path": "/repo/src/utils/parse_duration.py", "...": "..."}}]}}
 ```
 
 ### Step 4: the mandatory gate (excerpt of `gate-output.txt`)

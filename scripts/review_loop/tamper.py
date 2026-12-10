@@ -431,7 +431,7 @@ def report(repo: Path, before: str, exclude: Path | None = None) -> list[str]:
 
     Loudly on purpose. A reviewer writing into the repository it is reviewing
     is not a small thing: it puts text nobody wrote next to text somebody did,
-    in a tree whose next command is very often ``git add -A``.
+    in a tree that is often committed next, by --auto-commit or by hand.
     """
     touched = changed(before, snapshot(repo, exclude, before))
     if exclude is not None:

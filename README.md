@@ -218,8 +218,8 @@ own.
 |  4. merge agent applies suggested_fix's IN A CLEAN CONTEXT       |
 |     (separate Claude Code session; sees only the findings)       |
 |  5. mandatory gate: ruff check + ruff format + mypy + pytest     |
-|  6. auto-commit if --auto-commit: only the merge agent's edits,  |
-|     never other uncommitted work in the tree                     |
+|  6. auto-commit if --auto-commit: only files the merge agent     |
+|     changed; one already changed before it ran is left out       |
 +------------------------------------------------------------------+
 ```
 
@@ -241,7 +241,7 @@ The loop exits on the first of:
 | 2 | **Stuck** | The same fingerprinted blocking findings appeared two rounds in a row (the reviewers want a fix the merge agent can't or won't make) |
 | 3 | Merge agent failed | The merge subprocess crashed or returned non-JSON |
 | 4 | Gate failed | Lint / format / mypy / pytest failed after fixes were applied |
-| 5 | Commit/push failed | `--auto-commit` was set and git refused the push |
+| 5 | Commit/push failed | `--auto-commit` was set and git refused the commit or push, or could not list the tree |
 | 6 | Max rounds reached | `--max-rounds` (default 5) hit without convergence |
 | 7 | No reviewer results | Zero of 4 reviewers produced parseable JSON (rare, usually a CLI auth or network failure) |
 | 8 | **Secrets detected** | `scrub_diff.py` redacted at least one line. Rotate the leaked secret and re-stage the diff before re-running |
@@ -423,6 +423,12 @@ Common patterns:
 | Iterate locally without polluting git | omit `--auto-commit`, inspect each round's working tree |
 | CI gate enforcement only | use the loop with `--max-rounds 1`; the gate runs unconditionally |
 | Long autonomous session | `--max-rounds 10 --auto-commit` |
+
+`REVIEW_CONTEXT=<text>` replaces the one-line briefing every reviewer gets
+("Autonomous review. Find and report all issues; a person will fix them." with
+`--report-only`, "...Find and fix all issues until convergence." without). It
+is read as an instruction, not as data, so the run prints it whenever it is
+set; blank counts as unset.
 
 ### When to use which mode
 

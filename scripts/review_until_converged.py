@@ -69,7 +69,7 @@ from scripts.review_loop import (  # noqa: E402
 )
 # As _run: the name this shim has always exported, which importers of it still use.
 from scripts.review_loop.config import GIT  # noqa: E402
-from scripts.review_loop.git_ops import loop_changes, tree_state  # noqa: E402
+from scripts.review_loop.git_ops import GitStateError, own_changes, tree_state  # noqa: E402
 from scripts.review_loop.proc import run as _run  # noqa: E402
 
 __all__ = [
@@ -123,6 +123,22 @@ def _describe_results(results: list[dict[str, Any] | None], n_lines: int) -> str
     if n_lines >= _SUBSTANTIAL_DIFF:
         note += f" on {n_lines} lines -- treat as no coverage, not a clean bill"
     return line + note
+
+
+def _fixed_paths(
+    before: dict[str, str], repo: Path, round_dir: Path
+) -> list[str] | None:
+    """What the merge agent changed that --auto-commit may commit, or None if git
+    could not say. A file someone else had already changed is left out, and named."""
+    try:
+        own, shared = own_changes(before, repo, round_dir.parent)
+    except GitStateError as e:
+        print(f"\nCannot tell what the fix changed ({e}) -- stopping.")
+        return None
+    if shared:
+        # Committed whole, each would carry another writer's uncommitted edits.
+        print(f"  Not to be committed: changed before the fix too: {', '.join(shared)}")
+    return own
 
 
 def _run_one_round(
@@ -252,12 +268,19 @@ def _run_one_round(
         return 10, current_fp
 
     # What the merge agent changes is all --auto-commit may commit: other sessions'
-    # uncommitted work in the same tree must not ride along (git_ops.py).
-    before_fix = tree_state(repo)
+    # uncommitted work in the same tree must not ride along (git_ops.py). Measured
+    # before the gate, whose tests may write files of their own.
+    try:
+        before_fix = tree_state(repo) if auto_commit else {}
+    except GitStateError as e:
+        print(f"\nCannot record the tree before the fix ({e}) -- stopping.")
+        return 5, current_fp
     if not apply_fixes(blocking, round_dir, backends, repo):
         print("\nMerge agent failed -- stopping.")
         return 3, current_fp
-    fixed_paths = loop_changes(before_fix, repo, round_dir.parent)
+    fixed_paths = _fixed_paths(before_fix, repo, round_dir) if auto_commit else []
+    if fixed_paths is None:
+        return 5, current_fp
 
     gate_ok, gate_output = run_gate(repo)
     (round_dir / "gate-output.txt").write_text(gate_output)
@@ -274,6 +297,22 @@ def _run_one_round(
         return 5, current_fp
 
     return None, current_fp
+
+
+def round_context(report_only: bool) -> str:
+    """The one-line briefing every reviewer gets, outside the data markers.
+
+    ``REVIEW_CONTEXT`` replaces it, so a caller can brief a round without editing this
+    file. It is trusted text in every prompt, so the run prints it when it is used: a
+    stale export would otherwise change the reviews unseen. Blank counts as unset.
+    """
+    override = os.environ.get("REVIEW_CONTEXT", "").strip()
+    if override:
+        print(f"REVIEW_CONTEXT replaces the round briefing: {override!r}")
+        return override
+    if report_only:
+        return "Autonomous review. Find and report all issues; a person will fix them."
+    return "Autonomous review loop. Find and fix all issues until convergence."
 
 
 def main() -> int:
@@ -380,16 +419,7 @@ def main() -> int:
     print(f"Session: {session_dir}")
 
     previous_fp: set[FindingKey] = set()
-    context = (
-        # REVIEW_CONTEXT wins when set, so a caller can brief the round without editing this file;
-        # otherwise upstream's report-only / fix-loop distinction stands.
-        os.environ.get("REVIEW_CONTEXT")
-        or (
-            "Autonomous review. Find and report all issues; a person will fix them."
-            if args.report_only
-            else "Autonomous review loop. Find and fix all issues until convergence."
-        )
-    )
+    context = round_context(args.report_only)
 
     for round_num in range(1, args.max_rounds + 1):
         exit_code, previous_fp = _run_one_round(

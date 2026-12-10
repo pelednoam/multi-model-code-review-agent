@@ -69,6 +69,7 @@ from scripts.review_loop import (  # noqa: E402
 )
 # As _run: the name this shim has always exported, which importers of it still use.
 from scripts.review_loop.config import GIT  # noqa: E402
+from scripts.review_loop.git_ops import loop_changes, tree_state  # noqa: E402
 from scripts.review_loop.proc import run as _run  # noqa: E402
 
 __all__ = [
@@ -250,9 +251,13 @@ def _run_one_round(
         print("\nREPORT ONLY: findings written, nothing changed.")
         return 10, current_fp
 
+    # What the merge agent changes is all --auto-commit may commit: other sessions'
+    # uncommitted work in the same tree must not ride along (git_ops.py).
+    before_fix = tree_state(repo)
     if not apply_fixes(blocking, round_dir, backends, repo):
         print("\nMerge agent failed -- stopping.")
         return 3, current_fp
+    fixed_paths = loop_changes(before_fix, repo, round_dir.parent)
 
     gate_ok, gate_output = run_gate(repo)
     (round_dir / "gate-output.txt").write_text(gate_output)
@@ -264,7 +269,7 @@ def _run_one_round(
         return 4, current_fp
     print("Gate (lint + format + mypy + tests) pass.")
 
-    if auto_commit and not commit_and_push(round_num, len(blocking), repo):
+    if auto_commit and not commit_and_push(round_num, len(blocking), repo, fixed_paths):
         print("Commit/push failed -- stopping.")
         return 5, current_fp
 

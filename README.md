@@ -218,7 +218,8 @@ own.
 |  4. merge agent applies suggested_fix's IN A CLEAN CONTEXT       |
 |     (separate Claude Code session; sees only the findings)       |
 |  5. mandatory gate: ruff check + ruff format + mypy + pytest     |
-|  6. auto-commit if --auto-commit                                 |
+|  6. auto-commit if --auto-commit: only the merge agent's edits,  |
+|     never other uncommitted work in the tree                     |
 +------------------------------------------------------------------+
 ```
 
@@ -779,7 +780,7 @@ have detected it via fingerprint matching and exited with code 2
 | `scripts/review_loop/` | The convergence loop's package; also the full-mode runner's checks and extraction, through `runner_entry.py` |
 | `docs/agy-sandbox.md` | What agy's bubblewrap sandbox closes, what it does not, and its switches |
 | `docs/codex-sandbox.md` | Why codex's sandbox is verified before use, and how to fix a host where it is not read-only |
-| `tests/` | Test suite: `test_review_scripts.py` (the scrubber, preflight, loop and gate), `test_tamper.py`, `test_merge_agent.py`, `test_runner_script.py` (`run_full_review.sh`, the full-mode runner), `test_agy_*.py`, `test_reviewer_processes.py`, `test_runner_cli.py`; shared: `helpers.py` (the full-mode runner's source, and its shell functions), `agy_case.py`, `conftest.py` (switches agy off for every test unless it switches it on) |
+| `tests/` | Test suite: `test_review_scripts.py` (the scrubber, preflight, loop and gate), `test_tamper.py`, `test_merge_agent.py`, `test_git_ops.py` (what `--auto-commit` commits), `test_runner_script.py` (`run_full_review.sh`, the full-mode runner), `test_agy_*.py`, `test_reviewer_processes.py`, `test_runner_cli.py`; shared: `helpers.py` (the full-mode runner's source, and its shell functions), `agy_case.py`, `conftest.py` (switches agy off for every test unless it switches it on) |
 
 ## Key design decisions
 

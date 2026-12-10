@@ -79,7 +79,7 @@ def snapshot(repo: Path, exclude: Path | None = None, before: str | None = None)
         []
         if exclude is None
         else [
-            f"round {_shown(exclude / name)} {_fingerprint(exclude / name, False)}"
+            f"round {_shown(exclude / name)} {fingerprint(exclude / name, False)}"
             for name in _ROUND_INPUTS
         ]
     )
@@ -154,9 +154,10 @@ def _status_lines(repo: Path, exclude: Path | None) -> list[str]:
         if len(entry) < 4:
             continue
         status, path = entry[:2], entry[3:]
-        skip = status[0] in "RC"
+        # In either column: `git add -N` reports a rename in the worktree's (" R").
+        skip = status[0] in "RC" or status[1] in "RC"
         lines.append(
-            f"{status} {_shown(path)} {_fingerprint(repo / path, status == '!!')}"
+            f"{status} {_shown(path)} {fingerprint(repo / path, status == '!!')}"
         )
     return lines
 
@@ -207,7 +208,7 @@ def _control_lines(repo: Path) -> list[str]:
             parts += [config.parent / n for n in names]
         for part in parts:
             for control in _files(part):
-                lines.append(f"git {_shown(control)} {_fingerprint(control, False)}")
+                lines.append(f"git {_shown(control)} {fingerprint(control, False)}")
     # And the home's files that run code: hermes writes under --yolo, outside the
     # repository too, and a write to ~/.bashrc is no less a reviewer's for that. Files
     # named, not the directories (~/.config/**) the merge agent is kept out of whole.
@@ -216,7 +217,7 @@ def _control_lines(repo: Path) -> list[str]:
             if pattern.endswith("/**") or any(c in pattern for c in "*?["):
                 continue
             startup = home / pattern[2:]
-            lines.append(f"home {_shown(startup)} {_fingerprint(startup, False)}")
+            lines.append(f"home {_shown(startup)} {fingerprint(startup, False)}")
         # And what the loop's own git and ssh read next: their configs, which can name a
         # command to run (core.fsmonitor, a credential helper, ProxyCommand).
         xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -225,19 +226,19 @@ def _control_lines(repo: Path) -> list[str]:
             home / ".claude" / "settings.json", xdg / "git" / "config",
             xdg / "git" / "attributes",
         ):  # fmt: skip
-            lines.append(f"home {_shown(extra)} {_fingerprint(extra, False)}")
+            lines.append(f"home {_shown(extra)} {fingerprint(extra, False)}")
         # And the user's own bin directories, early on PATH: a program planted there
         # under git's name, or python's, is what the loop runs next.
         for bin_dir in (".local/bin", "bin", ".cargo/bin"):
             for program in _files(home / bin_dir):
-                lines.append(f"home {_shown(program)} {_fingerprint(program, True)}")
+                lines.append(f"home {_shown(program)} {fingerprint(program, True)}")
         # And the directories whose files run unasked (_HOME_RUN_DIRS).
         for run_dir in [
             *(home / name for name in _HOME_RUN_DIRS),
             *(xdg / name for name in _XDG_RUN_DIRS),
         ]:
             for runs in _files(run_dir):
-                lines.append(f"home {_shown(runs)} {_fingerprint(runs, True)}")
+                lines.append(f"home {_shown(runs)} {fingerprint(runs, True)}")
     # And what runs next by name: each program the loop runs, where PATH finds it and
     # what it resolves to (_PROGRAMS); and what is in each directory on PATH this user
     # can write, where one planted under any of their names would be found first.
@@ -245,15 +246,13 @@ def _control_lines(repo: Path) -> list[str]:
         found = shutil.which(name)
         if found:
             for program in dict.fromkeys((Path(found), Path(found).resolve())):
-                lines.append(f"exe {_shown(program)} {_fingerprint(program, True)}")
+                lines.append(f"exe {_shown(program)} {fingerprint(program, True)}")
     for entry in dict.fromkeys(os.environ.get("PATH", "").split(os.pathsep)):
         where = Path(entry or ".")
         if where.is_absolute() and where.is_dir() and os.access(where, os.W_OK):
             with contextlib.suppress(OSError):
                 for program in sorted(where.iterdir()):
-                    lines.append(
-                        f"path {_shown(program)} {_fingerprint(program, True)}"
-                    )
+                    lines.append(f"path {_shown(program)} {fingerprint(program, True)}")
     return sorted(set(lines))
 
 
@@ -274,7 +273,7 @@ def _files(path: Path) -> list[Path]:
     return []
 
 
-def _fingerprint(path: Path, cheap: bool) -> str:
+def fingerprint(path: Path, cheap: bool) -> str:
     """What is in ``path``: its content's hash, a link's target, or -- ``cheap``, for
     the many files under an ignored path -- its size and mtime. With its mode: a hook
     made executable runs at the next commit, and its bytes are the same. One lstat a
@@ -288,7 +287,7 @@ def _fingerprint(path: Path, cheap: bool) -> str:
                 target = path.resolve()
             except RuntimeError:  # a loop of links, which raised and ended the review
                 return f"link:{_shown(os.readlink(path))}:loop"
-            through = _fingerprint(target, cheap) if target.is_file() else "dangling"
+            through = fingerprint(target, cheap) if target.is_file() else "dangling"
             # Escaped as a name is: a reviewer chooses a link's target as freely.
             return f"link:{_shown(os.readlink(path))}:{through}"
         mode = f"{info.st_mode:o}"
@@ -410,7 +409,8 @@ _ROUND_INPUTS = ("diff.patch", "audit.json")
 def _strangers(round_dir: Path) -> list[str]:
     """Anything in the round's directory the round did not write: excluded from the
     tree's snapshot as a whole, it was a place a reviewer could plant a file unseen,
-    for --auto-commit's `git add -A` to commit where the directory is in the tree."""
+    for --auto-commit to commit, where the directory is in the tree, if the merge
+    agent's run changed it."""
     try:
         entries = sorted(round_dir.iterdir())
     except OSError:
@@ -431,7 +431,7 @@ def report(repo: Path, before: str, exclude: Path | None = None) -> list[str]:
 
     Loudly on purpose. A reviewer writing into the repository it is reviewing
     is not a small thing: it puts text nobody wrote next to text somebody did,
-    in a tree whose next command is very often ``git add -A``.
+    in a tree that is often committed next, by --auto-commit or by hand.
     """
     touched = changed(before, snapshot(repo, exclude, before))
     if exclude is not None:

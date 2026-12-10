@@ -380,7 +380,7 @@ class TestTamperHardening:
 
         fifo = tmp_path / "pipe"
         os.mkfifo(fifo)
-        assert tamper._fingerprint(fifo, False).startswith("special:")
+        assert tamper.fingerprint(fifo, False).startswith("special:")
 
     def test_a_hooks_path_holding_the_checkout_is_not_the_checkout(
         self, tmp_path: Path

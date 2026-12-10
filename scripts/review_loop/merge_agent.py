@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import subprocess
 import tempfile
 import uuid
@@ -20,6 +22,11 @@ from .config import MERGE_TIMEOUT, REPO_ROOT
 
 #: What the merge agent may use: it edits files, and nothing more.
 _MERGE_TOOLS = "Read Edit Write Grep Glob"
+#: Of those, the ones that write, each naming its file in ``file_path``: with no Bash,
+#: the only way the agent changes a file, so its transcript says which it changed.
+_WRITING_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+#: Its transcript, one event a line (``files_written`` reads it back).
+MERGE_OUTPUT = "merge-output.jsonl"
 
 #: Where the merge agent may not write, whatever it is told: what runs code on its own
 #: -- the repository's git hooks and config, and the shells' startup files. A scope on
@@ -211,9 +218,7 @@ def apply_fixes(
     (round_dir / "merge-prompt.txt").write_text(prompt)
     print(f"  Launching merge agent for {len(findings)} fixes...")
     # The Popen handles intentionally outlive these open() calls; closed in finally.
-    out_f = open(
-        round_dir / "merge-output.json", "w", encoding="utf-8", errors="replace"
-    )  # noqa: SIM115
+    out_f = open(round_dir / MERGE_OUTPUT, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
     err_f = open(
         round_dir / "merge-stderr.txt", "w", encoding="utf-8", errors="replace"
     )  # noqa: SIM115
@@ -250,8 +255,11 @@ def apply_fixes(
                 "user",
                 "--permission-mode",
                 "dontAsk",
+                # Every event, not only the last: its tool calls name the files it
+                # wrote, and --auto-commit commits those and no other.
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
             ],
             cwd=repo,
             stdin=feed,
@@ -273,3 +281,45 @@ def apply_fixes(
         out_f.close()
         err_f.close()
     return proc.returncode == 0
+
+
+def files_written(round_dir: Path, top: Path) -> set[str] | None:
+    """The files the merge agent's tools wrote, relative to ``top``, the work tree's
+    top level; or None if its transcript cannot be read, when nothing can be said
+    to be its doing.
+
+    A file that changed while it ran but that it did not write is someone else's:
+    another session's, in a tree they share, and not to be committed as a fix.
+    """
+    try:
+        lines = (round_dir / MERGE_OUTPUT).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    written: set[str] = set()
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        content = (event.get("message") or {}).get("content") or []
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            name, given = block.get("name"), (block.get("input") or {}).get("file_path")
+            if name in _WRITING_TOOLS and isinstance(given, str):
+                written.add(_relative(given, top))
+    return written
+
+
+def _relative(given: str, top: Path) -> str:
+    """``given``, a path the agent named (absolute, or relative to the work tree, where
+    it runs), as git names it: relative to ``top``, links in its directories resolved
+    as git resolves the tree's own path, the name itself not followed."""
+    where = Path(os.path.abspath(top / given))
+    with contextlib.suppress(OSError, RuntimeError):
+        where = where.parent.resolve() / where.name
+    with contextlib.suppress(ValueError):
+        return where.relative_to(top).as_posix()
+    return str(where)  # outside the tree: matches no path git lists

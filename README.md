@@ -218,7 +218,11 @@ own.
 |  4. merge agent applies suggested_fix's IN A CLEAN CONTEXT       |
 |     (separate Claude Code session; sees only the findings)       |
 |  5. mandatory gate: ruff check + ruff format + mypy + pytest     |
-|  6. auto-commit if --auto-commit                                 |
+|  6. auto-commit if --auto-commit: only files the merge agent     |
+|     wrote; one already changed before it ran, changed by someone |
+|     else meanwhile, or changed again by the gate is left out --  |
+|     and then the commit stays local; pushed only when it is all  |
+|     the branch has that its upstream lacks                       |
 +------------------------------------------------------------------+
 ```
 
@@ -226,7 +230,7 @@ Each step writes evidence under `data/reviews/<timestamp>_<branch>/round-N/`:
 
 - `audit.json` -- preflight output
 - `prompt-{1..4}.txt` + `result-{1..4}.json` -- reviewer prompts and parsed findings
-- `merge-prompt.txt` + `merge-output.json` -- what the merge agent saw and did
+- `merge-prompt.txt` + `merge-output.jsonl` -- what the merge agent saw and did (its transcript: the files its tools wrote are the ones `--auto-commit` may commit)
 - `gate-output.txt` -- combined output of all four gate steps
 - `convergence.json` -- diff vs previous round (new / repeated / resolved findings)
 
@@ -240,7 +244,7 @@ The loop exits on the first of:
 | 2 | **Stuck** | The same fingerprinted blocking findings appeared two rounds in a row (the reviewers want a fix the merge agent can't or won't make) |
 | 3 | Merge agent failed | The merge subprocess crashed or returned non-JSON |
 | 4 | Gate failed | Lint / format / mypy / pytest failed after fixes were applied |
-| 5 | Commit/push failed | `--auto-commit` was set and git refused the push |
+| 5 | Commit/push failed | `--auto-commit` was set and git refused the commit or push, or could not list the tree |
 | 6 | Max rounds reached | `--max-rounds` (default 5) hit without convergence |
 | 7 | No reviewer results | Zero of 4 reviewers produced parseable JSON (rare, usually a CLI auth or network failure) |
 | 8 | **Secrets detected** | `scrub_diff.py` redacted at least one line. Rotate the leaked secret and re-stage the diff before re-running |
@@ -394,7 +398,7 @@ shells' startup files. That does not make fix mode safe on a branch you
 would not run: the findings it applies come from reviewing that branch,
 the gate then runs the project's tests -- which it may have just
 edited -- and a commit runs the project's hooks; with `--auto-commit` the
-loop pushes whatever the agent wrote. It may not edit CI workflow files,
+loop commits what the agent wrote, and usually pushes it. It may not edit CI workflow files,
 but CI runs project files it can edit (a Makefile, tox.ini, package.json,
 conftest.py), so a pushed fix can run in CI with CI's secrets. Run
 fix mode, like the tests, only on code you trust; `--report-only` runs no
@@ -422,6 +426,14 @@ Common patterns:
 | Iterate locally without polluting git | omit `--auto-commit`, inspect each round's working tree |
 | CI gate enforcement only | use the loop with `--max-rounds 1`; the gate runs unconditionally |
 | Long autonomous session | `--max-rounds 10 --auto-commit` |
+
+`REVIEW_CONTEXT=<text>` (the convergence loop only; full mode's runner does
+not read it) replaces the one-line briefing every reviewer in the loop gets
+("Autonomous review. Find and report all issues; a person will fix them." with
+`--report-only`, "Autonomous review loop. Find and fix all issues until
+convergence." without). It is read as an instruction, not as data, so the run
+prints it whenever it is set and keeps it in the session's `context.txt`. It
+is taken as one line of at most 1000 characters; blank counts as unset.
 
 ### When to use which mode
 
@@ -507,7 +519,7 @@ started as `bash scripts/run_full_review.sh`, so `command -v bash` should print 
   If you have paid quota and want Pro, set `GEMINI_MODEL=gemini-2.5-pro`
   in your shell before running the agent.
 - [Antigravity CLI](https://antigravity.google/docs/cli/headless/) (`agy`)
-  for Google's frontier models, e.g. Gemini 4 Argon, in the readability
+  for Google's frontier models, e.g. Gemini 4 Neon, in the readability
   slot. On by default wherever it is installed, ahead of the gemini CLI;
   `REVIEW_USE_AGY` set to anything but `1`/`true`/`yes`/`on` switches it off. A project
   that pinned Bedrock (`.use-hermes`, `--prefer-hermes`, or a "hermes review" /
@@ -518,15 +530,17 @@ started as `bash scripts/run_full_review.sh`, so `command -v bash` should print 
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   agy                                   # once, interactively: Google sign-in
   ```
-  The model is picked for you each run: the best Gemini model `agy models`
-  lists for your sign-in -- newest version, then Pro/Argon over Flash over
-  Lite, then medium effort over high over low -- and the run prints which
-  one. Medium, not high: Argon at high effort waited six to nine minutes
-  before answering at all, and a review timed out. Claude and GPT
+  The model is picked for you each run: Neon, the default, if `agy models`
+  lists it for your sign-in, else the best Gemini model it does list --
+  newest version, then Pro/Argon over Flash over Lite. Either way medium
+  effort over high over low, and the run prints which one. Medium, not
+  high: Argon at high effort waited six to nine minutes before answering
+  at all, and a review timed out. xhigh and max, slower still, are picked
+  only when nothing else is listed, Neon's included. Claude and GPT
   models are passed over, because slots 1, 2 and 4 already cover those
   providers. Which models you get depends on your plan (Argon needs Google
-  AI Ultra or an eligible Gemini Enterprise plan); when it gets Argon, the
-  next run uses it. `AGY_MODEL=<slug>` overrides the pick.
+  AI Ultra or an eligible Gemini Enterprise plan). `AGY_MODEL=<slug>`
+  overrides the pick, e.g. to use Argon where Neon is also listed.
 
   **agy needs [bubblewrap](https://github.com/containers/bubblewrap)
   (`bwrap`), so Linux only.** agy cannot make itself read-only, so it runs
@@ -714,17 +728,15 @@ the one blocking finding and applies its `suggested_fix` verbatim:
 - Creates `tests/utils/test_parse_duration.py` with four tests
 - Edits `src/utils/parse_duration.py` to raise `ValueError` on unknown units
 
-It writes `merge-output.json`:
+Its transcript goes to `merge-output.jsonl`, one event a line. Its two
+writes are in it as tool calls, which is how `--auto-commit` knows these
+two files are the fix:
 
 ```json
-{
-  "fixes_applied": 1,
-  "fixes_skipped": 0,
-  "files_changed": [
-    "src/utils/parse_duration.py",
-    "tests/utils/test_parse_duration.py"
-  ]
-}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write",
+  "input": {"file_path": "/repo/tests/utils/test_parse_duration.py", "...": "..."}}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit",
+  "input": {"file_path": "/repo/src/utils/parse_duration.py", "...": "..."}}]}}
 ```
 
 ### Step 4: the mandatory gate (excerpt of `gate-output.txt`)
@@ -777,7 +789,7 @@ have detected it via fingerprint matching and exited with code 2
 | `scripts/review_loop/` | The convergence loop's package; also the full-mode runner's checks and extraction, through `runner_entry.py` |
 | `docs/agy-sandbox.md` | What agy's bubblewrap sandbox closes, what it does not, and its switches |
 | `docs/codex-sandbox.md` | Why codex's sandbox is verified before use, and how to fix a host where it is not read-only |
-| `tests/` | Test suite: `test_review_scripts.py` (the scrubber, preflight, loop and gate), `test_tamper.py`, `test_merge_agent.py`, `test_runner_script.py` (`run_full_review.sh`, the full-mode runner), `test_agy_*.py`, `test_reviewer_processes.py`, `test_runner_cli.py`; shared: `helpers.py` (the full-mode runner's source, and its shell functions), `agy_case.py`, `conftest.py` (switches agy off for every test unless it switches it on) |
+| `tests/` | Test suite: `test_review_scripts.py` (the scrubber, preflight, loop and gate), `test_tamper.py`, `test_merge_agent.py`, `test_git_ops.py` (what `--auto-commit` commits), `test_runner_script.py` (`run_full_review.sh`, the full-mode runner), `test_agy_*.py`, `test_reviewer_processes.py`, `test_runner_cli.py`; shared: `helpers.py` (the full-mode runner's source, and its shell functions), `agy_case.py`, `conftest.py` (switches agy off for every test unless it switches it on) |
 
 ## Key design decisions
 

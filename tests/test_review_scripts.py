@@ -3210,3 +3210,38 @@ class TestHostConfigManifests:
             audit = runner.run_preflight()
         assert audit["configuration_warnings"] == said
         assert audit["n_warnings"] == 2
+
+
+class TestRoundContext:
+    """REVIEW_CONTEXT: trusted text in every reviewer prompt, so it is shown when used."""
+
+    @staticmethod
+    def _context(report_only: bool) -> str:
+        from scripts.review_until_converged import round_context
+
+        return round_context(report_only)
+
+    def test_unset_keeps_the_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("REVIEW_CONTEXT", raising=False)
+        assert "report all issues" in self._context(report_only=True)
+        assert "fix all issues" in self._context(report_only=False)
+
+    def test_blank_counts_as_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("REVIEW_CONTEXT", "  \n")
+        assert "report all issues" in self._context(report_only=True)
+
+    def test_set_replaces_it_and_is_printed(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setenv("REVIEW_CONTEXT", " Review the auth changes. ")
+        assert self._context(report_only=True) == "Review the auth changes."
+        assert "Review the auth changes." in capsys.readouterr().out
+
+    def test_it_is_one_line_and_capped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setenv("REVIEW_CONTEXT", "line one\n\nline two " + "x" * 2000)
+        said = self._context(report_only=True)
+        assert said.startswith("line one line two ")
+        assert len(said) == 1000
+        assert "cut to its first 1000" in capsys.readouterr().out

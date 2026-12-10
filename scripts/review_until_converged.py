@@ -24,6 +24,7 @@ entry point and a back-compat re-export shim so existing imports like
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -68,6 +69,13 @@ from scripts.review_loop import (  # noqa: E402
 )
 # As _run: the name this shim has always exported, which importers of it still use.
 from scripts.review_loop.config import GIT  # noqa: E402
+from scripts.review_loop.git_ops import (  # noqa: E402
+    GitStateError,
+    own_changes,
+    tree_state,
+    work_tree,
+)
+from scripts.review_loop.merge_agent import files_written  # noqa: E402
 from scripts.review_loop.proc import run as _run  # noqa: E402
 
 __all__ = [
@@ -121,6 +129,36 @@ def _describe_results(results: list[dict[str, Any] | None], n_lines: int) -> str
     if n_lines >= _SUBSTANTIAL_DIFF:
         note += f" on {n_lines} lines -- treat as no coverage, not a clean bill"
     return line + note
+
+
+def _fixed_paths(
+    before: dict[str, str], repo: Path, session_dir: Path, round_dir: Path
+) -> tuple[dict[str, str], bool] | None:
+    """What the merge agent changed that --auto-commit may commit, each with what it
+    holds now, and whether that is all the fix changed; or None if git could not say.
+
+    Only files its own tools wrote: one that changed while it ran but that it did not
+    write is someone else's, and so is one that had already changed before. Each left
+    out is named. With its transcript unreadable, nothing is known to be its doing.
+    """
+    try:
+        top = work_tree(repo)
+        written = files_written(round_dir, top)
+        own, shared, foreign = own_changes(before, repo, session_dir, written or set())
+    except GitStateError as e:
+        print(f"\nCannot tell what the fix changed ({e}) -- stopping.")
+        return None
+    if written is None:
+        print("  Not to be committed: the merge agent's transcript cannot be read")
+    if shared:
+        # Committed whole, each would carry another writer's uncommitted edits.
+        print(f"  Not to be committed: changed before the fix too: {', '.join(shared)}")
+    if foreign:
+        print(
+            "  Not to be committed: changed while the fix ran, not by the merge"
+            f" agent: {', '.join(foreign)}"
+        )
+    return own, not (shared or foreign)
 
 
 def _run_one_round(
@@ -180,8 +218,9 @@ def _run_one_round(
     if touched and not report_only:
         # Before anything else ends the round -- converged, incomplete, stuck -- as well
         # as before the fixes: a round in which a reviewer wrote to the tree is not a
-        # clean bill, and the merge agent, the gate and --auto-commit's `git add -A`
-        # would have built on, run and pushed what it wrote. Its findings and outputs
+        # clean bill, and the merge agent, the gate and --auto-commit (which commits
+        # what changed while the merge agent ran) would have built on, run and pushed
+        # what it wrote. Its findings and outputs
         # are written all the same, above.
         print(
             "\nABORT: the reviewers changed the working tree; not converging, applying "
@@ -249,9 +288,25 @@ def _run_one_round(
         print("\nREPORT ONLY: findings written, nothing changed.")
         return 10, current_fp
 
+    # What the merge agent changes is all --auto-commit may commit: other sessions'
+    # uncommitted work in the same tree must not ride along (git_ops.py). Measured
+    # before the gate, whose tests may write files of their own.
+    try:
+        before_fix = tree_state(repo) if auto_commit else {}
+    except GitStateError as e:
+        print(f"\nCannot record the tree before the fix ({e}) -- stopping.")
+        return 5, current_fp
     if not apply_fixes(blocking, round_dir, backends, repo):
         print("\nMerge agent failed -- stopping.")
         return 3, current_fp
+    fixed = (
+        _fixed_paths(before_fix, repo, session_dir, round_dir)
+        if auto_commit
+        else ({}, True)
+    )
+    if fixed is None:
+        return 5, current_fp
+    fixed_paths, all_of_it = fixed
 
     gate_ok, gate_output = run_gate(repo)
     (round_dir / "gate-output.txt").write_text(gate_output)
@@ -263,11 +318,38 @@ def _run_one_round(
         return 4, current_fp
     print("Gate (lint + format + mypy + tests) pass.")
 
-    if auto_commit and not commit_and_push(round_num, len(blocking), repo):
+    if auto_commit and not commit_and_push(
+        round_num, len(blocking), repo, fixed_paths, push=all_of_it
+    ):
         print("Commit/push failed -- stopping.")
         return 5, current_fp
 
     return None, current_fp
+
+
+#: The longest REVIEW_CONTEXT taken.
+_CONTEXT_MAX = 1000
+
+
+def round_context(report_only: bool) -> str:
+    """The one-line briefing every reviewer gets, outside the data markers.
+
+    ``REVIEW_CONTEXT`` replaces it, so a caller can brief a round without editing this
+    file. It is trusted text in every prompt, so the run prints it when it is used: a
+    stale export would otherwise change the reviews unseen. Blank counts as unset. One
+    line, as the briefing it replaces, and no longer than ``_CONTEXT_MAX``: a pasted
+    document is not a briefing.
+    """
+    override = " ".join(os.environ.get("REVIEW_CONTEXT", "").split())
+    if len(override) > _CONTEXT_MAX:
+        print(f"REVIEW_CONTEXT cut to its first {_CONTEXT_MAX} characters")
+        override = override[:_CONTEXT_MAX]
+    if override:
+        print(f"REVIEW_CONTEXT replaces the round briefing: {override!r}")
+        return override
+    if report_only:
+        return "Autonomous review. Find and report all issues; a person will fix them."
+    return "Autonomous review loop. Find and fix all issues until convergence."
 
 
 def main() -> int:
@@ -280,7 +362,9 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
     parser.add_argument("--max-rounds", type=int, default=5)
     parser.add_argument(
-        "--auto-commit", action="store_true", help="Commit and push after each round"
+        "--auto-commit",
+        action="store_true",
+        help="Commit and push what the merge agent changed, after each round",
     )
     parser.add_argument("--review-dir", type=Path, default=None)
     parser.add_argument(
@@ -374,11 +458,9 @@ def main() -> int:
     print(f"Session: {session_dir}")
 
     previous_fp: set[FindingKey] = set()
-    context = (
-        "Autonomous review. Find and report all issues; a person will fix them."
-        if args.report_only
-        else "Autonomous review loop. Find and fix all issues until convergence."
-    )
+    context = round_context(args.report_only)
+    # What every reviewer was told, kept with what they answered.
+    (session_dir / "context.txt").write_text(context + "\n")
 
     for round_num in range(1, args.max_rounds + 1):
         exit_code, previous_fp = _run_one_round(
